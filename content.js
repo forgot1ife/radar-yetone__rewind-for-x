@@ -4,7 +4,11 @@
   const MAX_ITEMS = 3000; // oldest are dropped beyond this
   const PAGE = 80; // cards rendered per "page" in the drawer
   const SESSION_GAP = 10 * 60 * 1000; // a gap this long starts a new divider
-  const TWEET = 'article[data-testid="tweet"]';
+  // X serves two layouts. The older marks every part with data-testid. The
+  // one from December 2026 has none: a post is div[role=article] with its
+  // address in data-href, and its parts carry ids ending in -author, -time,
+  // -text, -social, -promoted and -attachments.
+  const TWEET = 'article[data-testid="tweet"], div[role="article"][data-href]';
 
   const t = (k, ...subs) => chrome.i18n.getMessage(k, subs.map(String)) || k;
   const alive = () => {
@@ -36,7 +40,7 @@
     return out.trim();
   }
 
-  // A quoted post sits in a div[role=link] inside the article.
+  // A quoted post sits in a div[role=link] inside the post, in both layouts.
   function inQuote(el, article) {
     const q = el.closest('div[role="link"]');
     return !!q && article.contains(q);
@@ -45,12 +49,26 @@
   const quoted = (article, sel) => [...article.querySelectorAll(sel)].find((e) => inQuote(e, article));
   // User-Name holds the display name, then "@handle · time".
   const displayName = (block) => textOf(block.firstElementChild || block).split('\n')[0].trim();
+  // A post id is a snowflake: the time it was posted is in its top bits.
+  function idTime(id) {
+    try {
+      return new Date(Number(BigInt(id) >> 22n) + 1288834974657).toISOString();
+    } catch {
+      return '';
+    }
+  }
+  const STATUS = /^\/([^/?#]+)\/status\/(\d+)/;
 
   function extract(article) {
+    return article.tagName === 'ARTICLE' ? extractTestIds(article) : extractPost(article);
+  }
+
+  // The layout with data-testid.
+  function extractTestIds(article) {
     // Ads have no timestamp link; skip them.
     const time = own(article, 'a[href*="/status/"] time');
     if (!time) return null;
-    const m = time.closest('a').getAttribute('href').match(/^\/([^/?#]+)\/status\/(\d+)/);
+    const m = time.closest('a').getAttribute('href').match(STATUS);
     if (!m) return null;
     const [, handle, id] = m;
 
@@ -62,17 +80,6 @@
     const avatar = own(article, '[data-testid="Tweet-User-Avatar"] img');
     const context = article.querySelector('[data-testid="socialContext"]');
 
-    const media = [];
-    const mediaEls = article.querySelectorAll(
-      '[data-testid="tweetPhoto"] img, [data-testid="videoPlayer"] video[poster], [data-testid="card.wrapper"] img'
-    );
-    for (const el of mediaEls) {
-      if (inQuote(el, article)) continue;
-      const src = el.tagName === 'VIDEO' ? el.getAttribute('poster') : el.currentSrc || el.src;
-      if (src && !src.startsWith('blob:') && !media.includes(src)) media.push(src);
-      if (media.length === 4) break;
-    }
-
     return {
       id,
       url: `https://x.com/${handle}/status/${id}`,
@@ -83,10 +90,76 @@
       quote: quoteText
         ? { name: quoteName ? displayName(quoteName) : '', text: textOf(quoteText) }
         : null,
-      media,
+      media: mediaOf(article,
+        '[data-testid="tweetPhoto"] img, [data-testid="videoPlayer"] video[poster], [data-testid="card.wrapper"] img'),
       context: context ? textOf(context) : '',
-      postedAt: time.getAttribute('datetime') || '',
+      postedAt: time.getAttribute('datetime') || idTime(id),
     };
+  }
+
+  // The layout without data-testid.
+  function extractPost(post) {
+    const m = (post.dataset.href || '').match(STATUS);
+    if (!m) return null;
+    // Ads say "Ad" where the time would be.
+    if (own(post, '[id$="-promoted"]') || !own(post, '[id$="-time"]')) return null;
+    const [, handle, id] = m;
+
+    const author = own(post, '[id$="-author"]');
+    const nameEl = author?.querySelector('[dir="auto"]');
+    const text = own(post, '[id$="-text"]');
+    const avatar = [...post.querySelectorAll('img')].find((i) => !inQuote(i, post) &&
+      i.getAttribute('alt')?.toLowerCase() === `@${handle.toLowerCase()}`) || own(post, '.x-avatar img');
+    const context = own(post, '[id$="-social"]');
+
+    // The quoted post: its name comes first, then its text.
+    const frame = post.querySelector('div[role="link"]');
+    let quote = null;
+    if (frame) {
+      const qName = frame.querySelector('[dir="auto"]:not([lang])');
+      const qText = frame.querySelector('.letterforms-chirp') || frame.querySelector('[dir="auto"][lang]');
+      quote = { name: qName ? textOf(qName) : '', text: qText ? textOf(qText) : '' };
+      if (!quote.name && !quote.text) quote = null;
+    }
+
+    return {
+      id,
+      url: `https://x.com/${handle}/status/${id}`,
+      handle,
+      name: (nameEl && textOf(nameEl)) || handle,
+      avatar: avatar?.src || '',
+      text: text ? textOf(text) : '',
+      quote,
+      // Avatars also show on videos (whose post it is); they're not media.
+      media: mediaOf(post, '[id$="-attachments"] img:not(.x-avatar img), [id$="-attachments"] video[poster]'),
+      context: context ? textOf(context) : '',
+      postedAt: idTime(id),
+    };
+  }
+
+  // X picks a photo's size by screen, and an image not yet loaded says
+  // "large"; keep one size, enough for the drawer, so a photo is one entry.
+  function sized(src) {
+    try {
+      const u = new URL(src);
+      if (u.hostname === 'pbs.twimg.com' && u.pathname.startsWith('/media/') && u.searchParams.has('name')) {
+        u.searchParams.set('name', 'small');
+        return u.href;
+      }
+    } catch {}
+    return src;
+  }
+
+  // A post's own pictures (a video's poster, a link card's image), up to four.
+  function mediaOf(article, sel) {
+    const media = [];
+    for (const el of article.querySelectorAll(sel)) {
+      if (inQuote(el, article)) continue;
+      const src = sized(el.tagName === 'VIDEO' ? el.getAttribute('poster') : el.currentSrc || el.src);
+      if (src && !src.startsWith('blob:') && !media.includes(src)) media.push(src);
+      if (media.length === 4) break;
+    }
+    return media;
   }
 
   // ------------------------------------------------------------------ storage
@@ -570,22 +643,40 @@
   // Stack the button on top of X's own floating buttons (Grok, chat) so it
   // never covers them; with none on screen it takes the corner.
   // On a phone X has a tab bar along the bottom and a compose button above it.
-  const DOCK = '[data-testid="GrokDrawerHeader"], [data-testid="chat-drawer-main"], [data-testid^="FloatingActionButtons"]';
-  const TAB_BAR = '[data-testid="BottomBar"]';
+  const DOCK = [
+    '[data-testid="GrokDrawerHeader"]', '[data-testid="chat-drawer-main"]', '[data-testid^="FloatingActionButtons"]',
+    '[data-slot="xds-dock-window"]', 'a[href="/compose/post"]',
+  ].join(', ');
+  // The tab bar: X's own mark for it, or whatever is fixed across the bottom.
+  function tabBar(vw, vh) {
+    const marked = document.querySelector('[data-testid="BottomBar"]');
+    if (marked) return marked.getBoundingClientRect();
+    for (let el of document.elementsFromPoint(vw / 2, vh - 2)) {
+      if (el === host) continue;
+      for (; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+        if (getComputedStyle(el).position !== 'fixed') continue;
+        const r = el.getBoundingClientRect();
+        return r.width >= vw * 0.9 && r.height <= 120 ? r : null;
+      }
+      return null;
+    }
+    return null;
+  }
   function place() {
+    const vw = document.documentElement.clientWidth;
+    const vh = document.documentElement.clientHeight;
     let top = Infinity;
     let right = 0;
     for (const el of document.querySelectorAll(DOCK)) {
       const r = el.getBoundingClientRect();
-      if (!r.width || !r.height || r.top < 80) continue;
+      // The sidebar's Post button is on the left; the floating ones on the right.
+      if (!r.width || !r.height || r.top < 80 || r.left < vw / 2) continue;
       if (r.top < top) [top, right] = [r.top, r.right];
     }
-    const vw = document.documentElement.clientWidth;
-    const vh = document.documentElement.clientHeight;
     let pos = top === Infinity ? ['20px', '20px'] : [`${Math.round(vw - right)}px`, `${Math.round(vh - top + 12)}px`];
     if (top === Infinity) {
-      const bar = document.querySelector(TAB_BAR)?.getBoundingClientRect();
-      if (bar?.height && bar.top > vh / 2) pos = ['16px', `${Math.round(vh - bar.top + 16)}px`];
+      const bar = tabBar(vw, vh);
+      if (bar?.height && bar.top > vh / 2 && bar.top < vh) pos = ['16px', `${Math.round(vh - bar.top + 16)}px`];
     }
     if (fab.style.right !== pos[0]) fab.style.right = pos[0];
     if (fab.style.bottom !== pos[1]) fab.style.bottom = pos[1];

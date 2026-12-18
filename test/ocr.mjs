@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
+import { newTweet } from './layouts.mjs';
 
 const { chromium } = createRequire(import.meta.url)('playwright');
 const ext = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -50,15 +51,9 @@ const pics = {
 };
 await painter.close();
 
-const tweet = (id, handle, name, text, src) => `
-  <div data-testid="cellInnerDiv"><article data-testid="tweet" role="article">
-    <div data-testid="User-Name"><a href="/${handle}"><span>${name}</span></a>
-      <div><a href="/${handle}">@${handle}</a> · <a href="/${handle}/status/${id}"><time datetime="2026-11-09T10:00:00.000Z">1h</time></a></div></div>
-    <div data-testid="tweetText"><span>${text}</span></div>
-    <a href="/${handle}/status/${id}/photo/1"><div data-testid="tweetPhoto"><img src="${src}"></div></a>
-  </article></div>`;
+const tweet = (id, handle, name, text, src) => newTweet(id, handle, name, text, { photos: [src] });
 const PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>
-  body { margin: 0; background: #fff; } article { height: 240px; overflow: hidden; } img { height: 120px; }
+  body { margin: 0; background: #fff; } [role="article"] { display: block; height: 240px; overflow: hidden; } li { list-style: none; } img { height: 120px; }
 </style></head><body><main>
 ${tweet('11', 'ann', 'Ann', 'look', pics.en)}${tweet('12', 'ben', 'Ben', '看图', pics.zh)}${tweet('13', 'cy', 'Cy', 'dots', pics.none)}
 </main></body></html>`;
@@ -111,13 +106,13 @@ assert.match(textOf('ben'), /图片里的文字/);
 assert.equal(textOf('cy').length < 4, true, 'a picture without words reads as (next to) nothing');
 console.log('ok  downloads with progress, reads every image');
 
-assert.deepEqual(await find('hello rewind'), ['Ann']);
-assert.deepEqual(await find('图片里'), ['Ben']);
-assert.deepEqual(await find('明天见'), ['Ben']);
+assert.deepEqual(await find('hello rewind'), ['Ann🔥']);
+assert.deepEqual(await find('图片里'), ['Ben🔥']);
+assert.deepEqual(await find('明天见'), ['Ben🔥']);
 // Tesseract puts a space between Chinese and digits ("11 月 9 日"), and a
 // phrase can run over a line break; neither stops a match.
-assert.deepEqual(await find('11月9日'), ['Ben']);
-assert.deepEqual(await find('文字明天'), ['Ben']);
+assert.deepEqual(await find('11月9日'), ['Ben🔥']);
+assert.deepEqual(await find('文字明天'), ['Ben🔥']);
 await page.locator('#x-rewind .search').fill('图片里');
 await page.mouse.move(10, 790);
 await page.waitForTimeout(300);
@@ -128,7 +123,7 @@ console.log('ok  search finds posts by the words in their images');
 await ocrBtn.click();
 assert.deepEqual(await find('hello rewind'), []);
 await ocrBtn.click();
-assert.deepEqual(await find('hello rewind'), ['Ann']);
+assert.deepEqual(await find('hello rewind'), ['Ann🔥']);
 await page.waitForTimeout(1500);
 assert.equal((await get('ocrState')).phase, 'ready');
 console.log('ok  toggles; the second time needs no download');
