@@ -168,7 +168,8 @@ for (const lang of ['en', 'zh_CN']) {
   let dark = false;
   await ctx.route(/^https:\/\/x\.com\//, (r) => r.fulfill({ contentType: 'text/html', body: PAGE(lang, dark) }));
   const sw = ctx.serviceWorkers()[0] || (await ctx.waitForEvent('serviceworker'));
-  await sw.evaluate((list) => chrome.storage.local.set({ items: list }), items(lang));
+  await sw.evaluate((list) => chrome.storage.local.set(
+    Object.fromEntries(list.map((it) => [`post:${it.id}`, it]))), items(lang));
   const page = await ctx.newPage();
 
   const shot = async (name, query = '') => {

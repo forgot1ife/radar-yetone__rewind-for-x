@@ -1,11 +1,11 @@
 // End-to-end check against a mock of X's timeline markup, served at
 // https://x.com/home so the real content script runs.
-//   node test/e2e.mjs   (needs Playwright with Chromium)
+//   node test/e2e.mjs [new|old]   (needs Playwright with Chromium)
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { pic, layouts } from './layouts.mjs';
+import { pic, layouts, storedPosts } from './layouts.mjs';
 
 // require() so a global install found through NODE_PATH works too.
 const { chromium } = createRequire(import.meta.url)('playwright');
@@ -35,7 +35,7 @@ ${layout === 'old'
   );
 </script></body></html>`;
 
-for (const layout of Object.keys(layouts)) {
+for (const layout of process.argv[2] ? [process.argv[2]] : Object.keys(layouts)) {
   console.log(`-- ${layout} layout`);
   const PAGE = page_(layout);
   const errors = [];
@@ -51,7 +51,7 @@ for (const layout of Object.keys(layouts)) {
     r.fulfill({ contentType: 'text/html', body: PAGE.replace('BG', theme.BG).replace('FG', theme.FG) })
   );
   const sw = ctx.serviceWorkers()[0] || (await ctx.waitForEvent('serviceworker'));
-  const stored = async () => (await sw.evaluate(() => chrome.storage.local.get('items'))).items || [];
+  const stored = () => storedPosts(sw);
   const ids = async () => (await stored()).map((i) => i.id).sort();
 
   const page = await ctx.newPage();
@@ -101,7 +101,11 @@ for (const layout of Object.keys(layouts)) {
   console.log('ok  other pages ignored, button hidden');
 
   // 4. The drawer lists everything newest-first and searches.
-  await page.evaluate(() => history.pushState({}, '', '/home'));
+  // As on X, the thread's posts leave the page a moment after its address.
+  await page.evaluate(() => {
+    history.pushState({}, '', '/home');
+    setTimeout(() => setTimeline(tweet('202', 'gina', 'Gina', 'my take', { quote: 'the original quoted text' })), 60);
+  });
   await page.waitForTimeout(800);
   // The button sits in X's column of floating buttons, above Grok, not on it.
   const fabBox = await page.locator('#x-rewind .fab').boundingBox();

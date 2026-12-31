@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
-import { newTweet } from './layouts.mjs';
+import { newTweet, storedPosts } from './layouts.mjs';
 
 const { chromium } = createRequire(import.meta.url)('playwright');
 const ext = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -65,7 +65,7 @@ page.on('pageerror', (e) => errors.push(e.message));
 await page.goto('https://x.com/home');
 await page.waitForFunction(() => document.getElementById('x-rewind'));
 await page.waitForTimeout(2500);
-assert.equal((await get('items')).length, 3);
+assert.equal((await storedPosts(sw)).length, 3);
 
 const names = () => page.locator('#x-rewind .card .name').allTextContents();
 const find = async (q) => {
@@ -98,7 +98,7 @@ assert.ok(new Set(progress).size > 2, 'progress moves in steps, not all at once'
 assert.equal(await ocrBtn.evaluate((b) => b.classList.contains('loading')), false);
 
 const ocr = await get('ocr');
-const items = await get('items');
+const items = await storedPosts(sw);
 const textOf = (h) => ocr[items.find((i) => i.handle === h).media[0]];
 console.log('    read:', JSON.stringify({ ann: textOf('ann'), ben: textOf('ben'), cy: textOf('cy') }));
 assert.match(textOf('ann'), /Hello Rewind/i);

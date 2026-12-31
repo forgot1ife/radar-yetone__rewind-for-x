@@ -52,3 +52,12 @@ export function newTweet(id, handle, name, text, o = {}) {
 }
 
 export const layouts = { new: newTweet, old: oldTweet };
+
+// What the extension has stored, newest first. Each post has a key of its
+// own, "post:<id>"; up to 0.2.1 they were one list under "items".
+export async function storedPosts(sw) {
+  const all = await sw.evaluate(() => chrome.storage.local.get(null));
+  const posts = new Map((all.items || []).map((i) => [i.id, i]));
+  for (const [k, v] of Object.entries(all)) if (k.startsWith('post:')) posts.set(v.id, v);
+  return [...posts.values()].sort((a, b) => b.seenAt - a.seenAt);
+}

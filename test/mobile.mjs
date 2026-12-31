@@ -1,11 +1,11 @@
 // Phone layout of x.com: a tab bar along the bottom and a compose button
 // above it, a touch screen 390px wide.
-//   node test/mobile.mjs   (needs Playwright with Chromium)
+//   node test/mobile.mjs [new|old]   (needs Playwright with Chromium)
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { layouts } from './layouts.mjs';
+import { layouts, storedPosts } from './layouts.mjs';
 
 const { chromium } = createRequire(import.meta.url)('playwright');
 const ext = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -31,7 +31,7 @@ ${tweet('1', 'ann', 'Ann', 'on the train', { photos: ['#36c'] })}${tweet('2', 'b
 </body></html>`;
 };
 
-for (const layout of Object.keys(layouts)) {
+for (const layout of process.argv[2] ? [process.argv[2]] : Object.keys(layouts)) {
   console.log(`-- ${layout} layout`);
   const PAGE = page_(layout);
   const errors = [];
@@ -47,7 +47,7 @@ for (const layout of Object.keys(layouts)) {
   });
   await ctx.route(/^https:\/\/x\.com\//, (r) => r.fulfill({ contentType: 'text/html', body: PAGE }));
   const sw = ctx.serviceWorkers()[0] || (await ctx.waitForEvent('serviceworker'));
-  const stored = async () => (await sw.evaluate(() => chrome.storage.local.get('items'))).items || [];
+  const stored = () => storedPosts(sw);
 
   const page = await ctx.newPage();
   page.on('pageerror', (e) => errors.push(e.message));

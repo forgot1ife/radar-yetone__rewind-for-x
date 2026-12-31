@@ -2,6 +2,7 @@
   'use strict';
 
   const MAX_ITEMS = 3000; // oldest are dropped beyond this
+  const KEY = 'post:'; // each post is stored under "post:<id>"
   const PAGE = 80; // cards rendered per "page" in the drawer
   const SESSION_GAP = 10 * 60 * 1000; // a gap this long starts a new divider
   // X serves two layouts. The older marks every part with data-testid. The
@@ -59,19 +60,29 @@
   }
   const STATUS = /^\/([^/?#]+)\/status\/(\d+)/;
 
+  // Whose post it is and its id, or null for an ad.
+  function addressOf(article) {
+    let href;
+    if (article.tagName === 'ARTICLE') {
+      // Ads have no timestamp link.
+      href = own(article, 'a[href*="/status/"] time')?.closest('a').getAttribute('href');
+    } else if (!own(article, '[id$="-promoted"]') && own(article, '[id$="-time"]')) {
+      // Ads say "Ad" where the time would be.
+      href = article.dataset.href;
+    }
+    const m = href?.match(STATUS);
+    return m ? { handle: m[1], id: m[2] } : null;
+  }
+
   function extract(article) {
-    return article.tagName === 'ARTICLE' ? extractTestIds(article) : extractPost(article);
+    const address = addressOf(article);
+    if (!address) return null;
+    return article.tagName === 'ARTICLE' ? extractTestIds(article, address) : extractPost(article, address);
   }
 
   // The layout with data-testid.
-  function extractTestIds(article) {
-    // Ads have no timestamp link; skip them.
+  function extractTestIds(article, { handle, id }) {
     const time = own(article, 'a[href*="/status/"] time');
-    if (!time) return null;
-    const m = time.closest('a').getAttribute('href').match(STATUS);
-    if (!m) return null;
-    const [, handle, id] = m;
-
     const nameBlock = own(article, '[data-testid="User-Name"]');
     const name = (nameBlock && displayName(nameBlock)) || handle;
     const text = own(article, '[data-testid="tweetText"]');
@@ -98,13 +109,7 @@
   }
 
   // The layout without data-testid.
-  function extractPost(post) {
-    const m = (post.dataset.href || '').match(STATUS);
-    if (!m) return null;
-    // Ads say "Ad" where the time would be.
-    if (own(post, '[id$="-promoted"]') || !own(post, '[id$="-time"]')) return null;
-    const [, handle, id] = m;
-
+  function extractPost(post, { handle, id }) {
     const author = own(post, '[id$="-author"]');
     const nameEl = author?.querySelector('[dir="auto"]');
     const text = own(post, '[id$="-text"]');
@@ -164,106 +169,146 @@
 
   // ------------------------------------------------------------------ storage
 
-  let saveTimer = 0;
-  function scheduleSave() {
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(save, 800);
+  // A post is written the moment it is seen, under a key of its own: the page
+  // may be reloaded right after, and other x.com tabs write theirs too.
+  let loaded = false;
+  function put(it) {
+    items.set(it.id, it);
+    chrome.storage.local.set({ [KEY + it.id]: it }).catch(() => {});
   }
   function sorted() {
     return [...items.values()].sort((a, b) => b.seenAt - a.seenAt);
   }
-  function save() {
-    if (!alive()) return;
-    const arr = sorted().slice(0, MAX_ITEMS);
-    if (arr.length < items.size) {
-      items.clear();
-      for (const it of arr) items.set(it.id, it);
-    }
-    chrome.storage.local.set({ items: arr }).catch(() => {});
+  function trim() {
+    if (!loaded || items.size <= MAX_ITEMS) return;
+    const old = sorted().slice(MAX_ITEMS);
+    for (const it of old) items.delete(it.id);
+    chrome.storage.local.remove(old.map((it) => KEY + it.id)).catch(() => {});
   }
 
-  // Merge what another x.com tab saved; the earliest sighting wins.
-  function merge(list) {
+  // What is known of a post, plus the fields that have since loaded; the same
+  // object when there are none.
+  function fill(prev, data) {
+    let next = prev;
+    for (const [k, v] of Object.entries(data)) {
+      if (Array.isArray(v) ? v.length > prev[k].length : v && !prev[k]) next = { ...next, [k]: v };
+    }
+    return next;
+  }
+
+  // What was stored before this page. Posts seen while it was being read are
+  // already in `items`; the first sighting is the one that counts.
+  function load(s) {
+    const stored = [...(s.items || [])]; // the one list of 0.2.1 and before, until background.js has split it
+    for (const [k, it] of Object.entries(s)) if (k.startsWith(KEY)) stored.push(it);
+    for (const it of stored) {
+      const mine = items.get(it.id);
+      if (!mine) items.set(it.id, it);
+      else if (it.seenAt < mine.seenAt) put(fill(it, mine));
+    }
+    loaded = true;
+    trim();
+  }
+
+  // What this tab or another one wrote or removed.
+  function sync(changes) {
     let changed = false;
-    for (const it of list || []) {
-      const prev = items.get(it.id);
-      if (!prev) {
-        items.set(it.id, it);
-        changed = true;
-      } else if (it.seenAt < prev.seenAt) {
-        prev.seenAt = it.seenAt;
-        changed = true;
+    for (const [k, { newValue: it }] of Object.entries(changes)) {
+      if (!k.startsWith(KEY)) continue;
+      const id = k.slice(KEY.length);
+      const prev = items.get(id);
+      if (!it) {
+        changed = items.delete(id) || changed;
+        continue;
       }
+      let next = prev ? fill(prev, it) : it;
+      if (it.seenAt < next.seenAt) next = { ...next, seenAt: it.seenAt };
+      if (next === prev) continue;
+      items.set(id, next);
+      changed = true;
     }
     return changed;
   }
 
   function record(article) {
-    if (!alive()) return;
     const data = extract(article);
     if (!data) return;
     const prev = items.get(data.id);
-    if (prev) {
-      // Keep the first sighting time; take fields that have since loaded.
-      const next = { ...prev };
-      for (const [k, v] of Object.entries(data)) {
-        if (Array.isArray(v) ? v.length > prev[k].length : v && !prev[k]) next[k] = v;
-      }
-      if (JSON.stringify(next) === JSON.stringify(prev)) return;
-      items.set(data.id, next);
-    } else {
-      items.set(data.id, { ...data, seenAt: Date.now() });
-    }
-    scheduleSave();
+    const next = prev ? fill(prev, data) : { ...data, seenAt: Date.now() };
+    if (next === prev) return;
+    put(next);
+    trim();
     if (open) scheduleRender();
   }
 
   // ---------------------------------------------------------------- watching
 
-  // A post counts as seen once half of it (or 40% of the screen, for tall
-  // ones) is on screen. Images often arrive a moment later, so look again.
+  // A post counts as seen once half of it, or 200px of a tall one, is on
+  // screen. The observer reports at every 1% of a post, so that a tall one is
+  // noticed as soon as it shows enough.
+  const seen = new WeakMap(); // element -> id of the post seen in it, null for none
+  function see(el) {
+    const id = addressOf(el)?.id ?? null;
+    if (seen.get(el) === id && (!id || items.has(id))) return;
+    seen.set(el, id);
+    record(el);
+    // Images often arrive a moment later, so look again, also when the post
+    // has left the page by then: the element still holds what it showed.
+    setTimeout(() => {
+      if (!alive()) return;
+      if (id ? items.has(id) && addressOf(el)?.id === id : el.isConnected && isHome()) record(el);
+    }, 1500);
+  }
+  // Posts on screen while another view was up: that view's own, or Home's
+  // behind a photo.
+  const away = new WeakSet();
   const io = new IntersectionObserver(
     (entries) => {
-      if (!isHome()) return;
+      if (!alive()) return;
       for (const e of entries) {
-        if (!e.isIntersecting) continue;
-        const shown = e.intersectionRect.height;
-        if (shown >= Math.min(e.boundingClientRect.height * 0.5, innerHeight * 0.4)) {
-          record(e.target);
-          const el = e.target;
-          setTimeout(() => el.isConnected && isHome() && record(el), 1500);
-        }
+        if (!isHome()) away.add(e.target);
+        else if (away.has(e.target)) continue;
+        else if (e.isIntersecting && e.intersectionRect.height >= Math.min(e.boundingClientRect.height * 0.5, 200)) see(e.target);
       }
     },
-    { threshold: [0, 0.25, 0.5, 0.75, 1] }
+    { threshold: Array.from({ length: 101 }, (_, i) => i / 100) }
   );
-  const observed = new Set();
-  let scanQueued = false;
-  function scan() {
-    scanQueued = false;
-    for (const el of observed) {
-      if (!el.isConnected) {
-        io.unobserve(el);
-        observed.delete(el);
-      }
-    }
-    for (const el of document.querySelectorAll(TWEET)) {
-      if (!observed.has(el)) {
-        observed.add(el);
-        io.observe(el);
-      }
+  // Observing afresh reports where the post is now, even if it hasn't moved.
+  function watch(root) {
+    const posts = [...root.querySelectorAll(TWEET)];
+    if (root.nodeType === Node.ELEMENT_NODE && root.matches(TWEET)) posts.push(root);
+    for (const el of posts) {
+      io.unobserve(el);
+      io.observe(el);
     }
   }
-  const mo = new MutationObserver(() => {
+  // Observed right as they are added, posts are measured in the very frame
+  // that first shows them. X may also turn one post into another in place.
+  const mo = new MutationObserver((changes) => {
     if (!alive()) {
       mo.disconnect();
       io.disconnect();
       return;
     }
-    if (!scanQueued) {
-      scanQueued = true;
-      requestAnimationFrame(scan);
+    for (const c of changes) {
+      if (c.type === 'attributes') watch(c.target);
+      else for (const n of c.addedNodes) if (n.nodeType === Node.ELEMENT_NODE) watch(n);
     }
+  });
+  mo.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-href'] });
+  watch(document);
+  // Home can refresh behind a photo or the composer, where nothing is
+  // recorded, so look at what it shows on the way back. The other view's posts
+  // stay in the page a moment longer than its address (some 50ms).
+  let backTimer = 0;
+  window.navigation?.addEventListener('currententrychange', () => {
+    clearTimeout(backTimer);
+    if (!isHome()) return;
+    backTimer = setTimeout(() => {
+      if (!alive() || !isHome()) return;
+      for (const el of document.querySelectorAll(TWEET)) away.delete(el);
+      watch(document);
+    }, 500);
   });
 
   // ---------------------------------------------------------------------- UI
@@ -635,6 +680,7 @@
   }
 
   function theme() {
+    if (!document.body) return;
     const m = getComputedStyle(document.body).backgroundColor.match(/\d+/g);
     const [r, g, b] = (m || [255, 255, 255]).map(Number);
     host.dataset.theme = r + g + b > 600 ? 'light' : r + g + b < 10 ? 'dark' : 'dim';
@@ -753,9 +799,8 @@
       return;
     }
     disarm();
+    if (alive()) chrome.storage.local.remove(['items', ...[...items.keys()].map((id) => KEY + id)]).catch(() => {});
     items.clear();
-    clearTimeout(saveTimer);
-    if (alive()) chrome.storage.local.set({ items: [] });
     render();
   });
 
@@ -773,13 +818,13 @@
   // X is a single-page app: follow route changes for the button, and keep it
   // clear of X's floating buttons as they come and go.
   let lastPath = '';
-  setInterval(() => {
+  function follow() {
     if (isHome()) place();
     if (location.pathname === lastPath) return;
     lastPath = location.pathname;
     fab.hidden = !isHome();
     if (isHome()) theme();
-  }, 500);
+  }
   addEventListener('resize', () => isHome() && place(), { passive: true });
 
   // ------------------------------------------------------------------- start
@@ -794,25 +839,26 @@
     if (changes.ocr) ocr = changes.ocr.newValue || {};
     if (changes.ocrOn || changes.ocrState) showOcr();
     if ((changes.ocr || changes.ocrOn) && open && search.value.trim()) scheduleRender();
-    if (!changes.items) return;
-    const next = changes.items.newValue || [];
-    if (!next.length && items.size) items.clear(); // cleared in another tab
-    if (merge(next) || !next.length) open && scheduleRender();
+    if (sync(changes) && open) scheduleRender();
   });
 
-  chrome.storage.local.get(['items', 'filter', 'ocr', 'ocrOn', 'ocrState']).then((s) => {
-    merge(s.items);
+  // Watching starts with the page; the drawer waits until the page has
+  // settled, so that X finds only its own markup when it starts up.
+  const settled = new Promise((ok) => {
+    if (document.readyState !== 'loading') return ok();
+    addEventListener('DOMContentLoaded', () => setTimeout(ok, 200), { once: true });
+    addEventListener('load', ok, { once: true });
+  });
+  chrome.storage.local.get(null).then(async (s) => {
+    load(s);
     setFilter(s.filter || 'all');
     ocr = s.ocr || {};
     ocrOn = !!s.ocrOn;
     ocrState = s.ocrState || null;
     showOcr();
+    await settled;
     document.documentElement.append(host);
-    lastPath = location.pathname;
-    fab.hidden = !isHome();
-    theme();
-    place();
-    mo.observe(document.body, { childList: true, subtree: true });
-    scan();
+    follow();
+    setInterval(follow, 500);
   });
 })();

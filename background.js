@@ -9,6 +9,29 @@ chrome.action.onClicked.addListener(async (tab) => {
   }
 });
 
+// ------------------------------------------------------------- stored posts
+//
+// content.js keeps each post under "post:<id>". Up to 0.2.1 they were one
+// list, "items": split it, in batches, since two copies of everything might
+// not fit in the storage quota.
+
+const KEY = 'post:';
+
+async function splitItems() {
+  let { items } = await chrome.storage.local.get('items');
+  if (!items) return;
+  while (items.length) {
+    const batch = items.slice(0, 300);
+    const have = await chrome.storage.local.get(batch.map((it) => KEY + it.id));
+    await chrome.storage.local.set(
+      Object.fromEntries(batch.map((it) => [KEY + it.id, it]).filter(([k]) => !have[k])));
+    items = items.slice(batch.length);
+    await chrome.storage.local.set({ items });
+  }
+  await chrome.storage.local.remove('items');
+}
+splitItems().catch((e) => console.warn('[rewind] split', e));
+
 // ------------------------------------------------------------ text in images
 //
 // With "ocrOn" set, every image of a recorded post is read once, newest
@@ -78,16 +101,20 @@ let again = false;
 let failed = false; // stay put after a failed download until asked to retry
 
 async function pumpOnce() {
-  const { ocrOn, items = [], ocr = {} } = await chrome.storage.local.get(['ocrOn', 'items', 'ocr']);
+  const { ocrOn } = await chrome.storage.local.get('ocrOn');
   if (!ocrOn) {
     await closeDoc();
     return;
   }
   if (failed) return;
+  const all = await chrome.storage.local.get(null);
+  const { items = [], ocr = {} } = all;
+  const posts = [...items, ...Object.keys(all).filter((k) => k.startsWith(KEY)).map((k) => all[k])]
+    .sort((a, b) => b.seenAt - a.seenAt);
 
   const keep = new Set();
   const todo = [];
-  for (const it of items) {
+  for (const it of posts) {
     for (const src of it.media || []) {
       keep.add(src);
       if (!(src in ocr)) todo.push(src);
@@ -163,7 +190,7 @@ chrome.storage.onChanged.addListener((c, area) => {
   if (c.ocrOn || c.ocrRetry) {
     failed = false;
     schedulePump(0);
-  } else if (c.items) {
+  } else if (Object.keys(c).some((k) => k.startsWith(KEY))) {
     schedulePump(3000); // posts arrive in bursts while scrolling
   }
 });
